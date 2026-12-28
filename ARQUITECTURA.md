@@ -1,4 +1,18 @@
-# PULSO · Decisiones de fase 1
+# PULSO · Arquitectura
+
+## Plan por etapas
+
+1. Integración con Windows, supervisión y regulación reversible de memoria.
+2. Optimización de RAM, CPU, procesos y energía. En evaluación en esta rama.
+3. Detección de juegos y perfiles automáticos.
+4. Supervisión de conexiones y detección de comportamientos anómalos.
+5. Personalización de la barra de tareas, menú Inicio y buscador.
+
+## Fase 2 · Primer incremento
+
+`energy.rs` traduce la alimentación indicada por Windows y conserva el historial de CPU por PID y hora de creación. Solo evalúa intervalos nuevos del inventario. El motor descarta los intervalos si no puede identificar la aplicación activa. Las reglas de memoria y energía tienen diarios separados y comparten las verificaciones de identidad y el mecanismo de restauración. Un fallo de restauración impide nuevas intervenciones. La alfa usa un directorio de datos propio y conserva los permisos en un único archivo que se reemplaza de forma atómica. El prefijo `eco` seguido de una tabulación identifica las rutas con ambos permisos.
+
+## Base de fase 1
 
 Una aplicación de escritorio por sesión, con permisos del usuario. Una sola cola de mensajes Win32 serializa muestras, cambios de configuración, eventos de foco y cierre. Sin servicio, controlador ni servidor local.
 

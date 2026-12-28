@@ -12,6 +12,7 @@ use windows::{Win32::Storage::FileSystem::*, core::PCWSTR};
 pub struct Store {
     pub root: PathBuf,
     pub allowed: BTreeSet<String>,
+    pub eco: BTreeSet<String>,
 }
 
 impl Store {
@@ -20,13 +21,17 @@ impl Store {
         let mut s = Self {
             root,
             allowed: BTreeSet::new(),
+            eco: BTreeSet::new(),
         };
         let list = s.read("permitidas.txt")?;
-        s.allowed = list
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
+        for line in list.lines().filter(|l| !l.is_empty()) {
+            if let Some(path) = line.strip_prefix("eco\t") {
+                s.eco.insert(path.to_owned());
+                s.allowed.insert(path.to_owned());
+            } else {
+                s.allowed.insert(line.to_owned());
+            }
+        }
         Ok(s)
     }
     fn read(&self, name: &str) -> io::Result<String> {
@@ -57,21 +62,49 @@ impl Store {
         if !next.remove(path) {
             next.insert(path.to_owned());
         }
-        self.write(
-            "permitidas.txt",
-            &next.iter().cloned().collect::<Vec<_>>().join("\n"),
-        )?;
-        self.allowed = next;
+        let mut eco = self.eco.clone();
+        eco.remove(path);
+        self.permissions(next, eco)
+    }
+    pub fn toggle_eco(&mut self, path: &str) -> io::Result<()> {
+        if !self.allowed.contains(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut next = self.eco.clone();
+        if !next.remove(path) {
+            next.insert(path.to_owned());
+        }
+        self.permissions(self.allowed.clone(), next)
+    }
+    fn permissions(&mut self, allowed: BTreeSet<String>, eco: BTreeSet<String>) -> io::Result<()> {
+        let data = allowed
+            .iter()
+            .map(|p| {
+                if eco.contains(p) {
+                    format!("eco\t{p}")
+                } else {
+                    p.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.write("permitidas.txt", &data)?;
+        self.allowed = allowed;
+        self.eco = eco;
         Ok(())
     }
-    pub fn journal<'a>(&self, items: impl Iterator<Item = (Id, &'a str)>) -> io::Result<()> {
+    pub fn journal<'a>(
+        &self,
+        file: &str,
+        items: impl Iterator<Item = (Id, &'a str)>,
+    ) -> io::Result<()> {
         let s = items
             .map(|(id, path)| format!("{}\t{}\t{path}\n", id.pid, id.born))
             .collect::<String>();
-        self.write("pendientes.txt", &s)
+        self.write(file, &s)
     }
-    pub fn pending(&self) -> io::Result<Vec<(Id, String)>> {
-        self.read("pendientes.txt")?
+    pub fn pending(&self, file: &str) -> io::Result<Vec<(Id, String)>> {
+        self.read(file)?
             .lines()
             .map(|line| {
                 let mut parts = line.splitn(3, '\t');
@@ -137,10 +170,20 @@ mod tests {
         let mut s = Store::load(dir.clone()).unwrap();
         assert!(s.allowed.contains(path));
         let id = Id { pid: 12, born: 321 };
-        s.journal([(id, path)].into_iter()).unwrap();
-        assert_eq!(s.pending().unwrap(), vec![(id, path.into())]);
+        assert!(s.eco.is_empty());
+        s.toggle_eco(path).unwrap();
+        let mut s = Store::load(dir.clone()).unwrap();
+        assert!(s.eco.contains(path) && s.allowed.contains(path));
+        s.journal("pendientes.txt", [(id, path)].into_iter())
+            .unwrap();
+        assert_eq!(
+            s.pending("pendientes.txt").unwrap(),
+            vec![(id, path.into())]
+        );
         s.toggle(path).unwrap();
         assert!(s.allowed.is_empty());
+        assert!(s.eco.is_empty());
+        assert!(s.toggle_eco(path).is_err());
         for _ in 0..140 {
             s.log(&"a".repeat(1024));
         }

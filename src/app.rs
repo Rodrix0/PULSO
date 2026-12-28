@@ -190,16 +190,28 @@ impl App {
                 )
             }
             ALLOWED => {
-                rows = e.store.allowed.iter().map(|p| format!("  {p}")).collect();
+                rows = e
+                    .store
+                    .allowed
+                    .iter()
+                    .map(|p| {
+                        let mode = if e.store.eco.contains(p) {
+                            "RAM + Eco"
+                        } else {
+                            "RAM"
+                        };
+                        format!("  {mode:10}  {p}")
+                    })
+                    .collect();
                 if rows.is_empty() {
                     rows.push(
                         "  Ninguna aplicación autorizada. Seleccioná una en Procesos.".into(),
                     );
                 }
                 (
-                    "Permisos por ruta completa · solo aplicaciones de escritorio en segundo plano",
-                    "Revocar permiso",
-                    "",
+                    "EcoQoS opcional · solo con batería y CPU de al menos 2 % durante 30 s en segundo plano",
+                    "Revocar esta ruta",
+                    "Configurar EcoQoS…",
                 )
             }
             STARTUP => {
@@ -323,7 +335,7 @@ impl App {
         }
         let ask = if self.page == PROCESSES {
             format!(
-                "¿Autorizar esta ruta para simulación y modo real?\n\n{item}\n\nSolo para aplicaciones comunes de confianza. No autorices juegos, sistemas antitrampas, controladores ni software de seguridad. El permiso también se aplica a futuras versiones en la misma ruta."
+                "¿Autorizar la regulación de RAM para esta ruta en simulación y modo real?\n\n{item}\n\nSolo para aplicaciones comunes de confianza. No autorices juegos, sistemas antitrampas, controladores ni software de seguridad. El permiso también se aplica a futuras versiones en la misma ruta. EcoQoS se habilita por separado."
             )
         } else {
             format!("¿Revocar el permiso de esta ruta?\n\n{item}")
@@ -344,6 +356,35 @@ impl App {
                         "Revocada"
                     }
                 ));
+            }
+        }
+        self.tick(CLOCK);
+    }
+    fn eco_permission(&mut self) {
+        let Some(path) = self
+            .engine
+            .store
+            .allowed
+            .iter()
+            .nth(self.view.selected())
+            .cloned()
+        else {
+            self.dialog("Seleccioná una ruta autorizada.", false);
+            return;
+        };
+        let enable = !self.engine.store.eco.contains(&path);
+        let action = if enable { "Habilitar" } else { "Deshabilitar" };
+        if !self.reset() {
+            return;
+        }
+        let ask = format!(
+            "¿{action} EcoQoS para esta aplicación?\n\n{path}\n\nSolo en batería, tras 30 s en segundo plano con CPU ≥ 2 %. En modo real Windows podrá reducir su rendimiento. Evitá aplicaciones de audio, vídeo, juegos o trabajo sensible a la latencia. El permiso de RAM se conserva."
+        );
+        if self.dialog(&ask, true) {
+            if self.engine.store.toggle_eco(&path).is_ok() {
+                self.engine.store.log(&format!("{action} EcoQoS · {path}"));
+            } else {
+                self.dialog("No se pudo guardar el permiso.", false);
             }
         }
         self.tick(CLOCK);
@@ -416,7 +457,7 @@ impl App {
                 if self.engine.live{
                     self.engine.live=false;
                     self.engine.store.log("Simulación");
-                }else if !self.engine.reg.fault && self.dialog("¿Activar el modo real hasta salir de PULSO?\n\nAl superar el 88 % de RAM durante 20 s se reducirá la prioridad de memoria de las aplicaciones autorizadas en segundo plano. Podrían tardar más en responder. Verificá primero el registro de simulación.",true){
+                }else if !self.engine.fault() && self.dialog("¿Activar el modo real hasta salir de PULSO?\n\nRAM: prioridad reducida si se supera el 88 % durante 20 s.\nEcoQoS: solo con permiso adicional, en batería y con CPU ≥ 2 % durante 30 s en segundo plano.\n\nLas aplicaciones podrían tardar más en responder. Revisá primero el registro de simulación.",true){
                     self.engine.live=true;
                     self.engine.store.log("Modo real");
                 }
@@ -425,6 +466,7 @@ impl App {
             }
             PRIMARY => self.primary(),
             SECONDARY if self.page == PROCESSES => self.cpu_sort = !self.cpu_sort,
+            SECONDARY if self.page == ALLOWED => self.eco_permission(),
             SECONDARY if self.page == STARTUP => {
                 if !integration::settings() {
                     self.dialog("Abrí Configuración > Aplicaciones > Inicio.", false);

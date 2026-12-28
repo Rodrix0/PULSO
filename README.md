@@ -1,8 +1,20 @@
-# PULSO · Fase 1
+# PULSO · Fase 2 · 0.2.0-alpha.1
 
 Monitor y regulador de prioridad de memoria para Windows 11 x64. Aplicación portátil, local y sin telemetría. No instala servicios ni requiere administrador. La primera ejecución no tiene permisos sobre ninguna aplicación. Cada arranque comienza en **simulación**, incluso si la sesión anterior usó el modo real.
 
-## Inicio rápido desde GitHub
+## Prueba de CPU y energía
+
+Esta versión experimental usa `%LOCALAPPDATA%\PULSO-Alpha`. Conservá la versión anterior y usá **Salir** antes de cambiar de versión. Ambas comparten el límite de una instancia y el nombre de la entrada opcional de inicio. Es preferible dejar el inicio desactivado en la alfa.
+
+1. Abrí PULSO y verificá que indique **Simulación · Alfa**. El panel muestra si se detectó batería o corriente externa.
+2. En **Procesos** autorizá una aplicación de escritorio de confianza para RAM. En **Autorizadas** seleccioná esa misma ruta y pulsá **Configurar EcoQoS**. Aceptá solo si también querés evaluar la regla de energía. La fila cambia de **RAM** a **RAM + Eco**.
+3. Con batería, dejá esa aplicación trabajando en segundo plano y otra aplicación normal en primer plano. La condición de entrada requiere al menos 2 % de la capacidad total de CPU del equipo durante 30 segundos de muestras consecutivas. La CPU se evalúa por proceso, cada 5 segundos aproximadamente. Al recibir el foco o perder la identificación del primer plano, se reinicia el conteo.
+4. En **Registro → Actualizar** buscá las decisiones de EcoQoS. Volvé a enfocar la aplicación para comprobar la restauración simulada. También se retira la regla al conectar el cargador, perder certeza sobre la fuente de alimentación, suspender el equipo o permanecer por debajo del 1 % durante 20 segundos. Los umbrales son experimentales.
+5. **Configurar EcoQoS** permite quitar únicamente el permiso adicional. **Revocar esta ruta** elimina ambos permisos. Los permisos persisten, el modo real se confirma de nuevo en cada sesión.
+
+En modo real, PULSO pide [EcoQoS mediante SetProcessInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation) solo si las máscaras de energía están a cero. Al restaurar devuelve el control a Windows si las máscaras aún coinciden con las aplicadas. No se cambia el plan global de energía ni se fija un límite de CPU. Evitá habilitarlo en tareas de audio, vídeo, juegos y aplicaciones sensibles a la latencia. El ahorro de batería y el impacto en tiempos de ejecución quedan por medir.
+
+## Inicio rápido desde el código
 
 Con Rust estable y el enlazador de Windows instalados, abrí PowerShell en la raíz del repositorio.
 
@@ -11,7 +23,7 @@ cargo build --release --locked
 .\target\release\pulso.exe
 ```
 
-La medición de diez minutos en bandeja dio **0,0153 % de CPU media y 12,71 MB de RAM residente media** en un equipo de prueba. Consultá las [condiciones y limitaciones](PRUEBAS.md) antes de comparar resultados.
+La medición de diez minutos de la versión 0.1.0 sigue disponible como [referencia de la fase anterior](PRUEBAS.md). No se debe extrapolar a la alfa.
 
 ## Instalación y ejecución
 
@@ -46,17 +58,17 @@ El temporizador Win32 solicita muestras cada 2,5 s. Se mide tiempo transcurrido 
 
 La regulación se limita a procesos con ventana de escritorio visible y titulada, mismo usuario y sesión, identidad verificada por PID, hora de creación y ruta, sin protección ni condición crítica según Windows. Se excluyen procesos y rutas sensibles conocidos. Estos filtros no reconocen todo el software posible. Si una comprobación de elegibilidad falla se omite esa candidata. La autorización por ruta no se propaga a ejecutables auxiliares distintos.
 
-Solo se cambia la prioridad de memoria de normal (5) a inferior a normal (4) mediante [SetProcessInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation). Se consulta con [GetProcessInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessinformation). Es una indicación para Windows sobre qué páginas priorizar bajo presión. No garantiza liberar RAM y puede aumentar fallos de página o latencia. No cambia la prioridad de CPU, fuerza recortes, inyecta código, detiene procesos ni modifica el kernel. Solo se restaura si la prioridad aún es 4. Un tercero que asigne exactamente 4 es indistinguible.
+La regla de RAM cambia la prioridad de memoria de normal (5) a inferior a normal (4) mediante [SetProcessInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation). Se consulta con [GetProcessInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessinformation). Es una indicación para Windows sobre qué páginas priorizar bajo presión. No garantiza liberar RAM y puede aumentar fallos de página o latencia. No cambia la prioridad de CPU, fuerza recortes, inyecta código, detiene procesos ni modifica el kernel. Solo se restaura si la prioridad aún es 4. Un tercero que asigne exactamente 4 es indistinguible.
 
 ## Datos y recuperación
 
-`%LOCALAPPDATA%\PULSO` contiene `permitidas.txt`, `pendientes.txt`, posibles temporales y `acciones.log` con una rotación en `anterior.log` (hasta 64 KiB por archivo). El registro incluye segundos Unix, eventos y, para intervenciones, PID y ruta. No se transmite. El diario se escribe antes de las intervenciones reales. En un cierre abrupto, al volver a ejecutar PULSO se verifica la identidad y se intenta restaurar antes de iniciar la simulación. Esto puede escribir una restauración de una sesión real previa. Hasta entonces el proceso afectado puede conservar la prioridad reducida. Al acabar ese proceso desaparece el cambio. No borres el diario con intervenciones pendientes.
+`%LOCALAPPDATA%\PULSO-Alpha` contiene `permitidas.txt`, `pendientes.txt`, `eco-pendientes.txt`, posibles temporales y `acciones.log` con una rotación en `anterior.log` (hasta 64 KiB por archivo). El registro incluye segundos Unix, eventos y, para intervenciones, PID y ruta. No se transmite. El diario se escribe antes de las intervenciones reales. En un cierre abrupto, al volver a ejecutar PULSO se verifica la identidad y se intenta restaurar antes de iniciar la simulación. Esto puede escribir una restauración de una sesión real previa. Hasta entonces el proceso afectado puede conservar la prioridad reducida. Al acabar ese proceso desaparece el cambio. No borres el diario con intervenciones pendientes.
 
 ## Desinstalación
 
 1. Si activaste el inicio, quitalo en **Inicio** y usá **Salir**. Si hubo una interrupción, abrí primero la misma copia para recuperar las prioridades.
 2. En PowerShell, desde la carpeta del paquete, ejecutá `.\Desinstalar.ps1 -WhatIf` para revisar y `.\Desinstalar.ps1` para aplicar. El script comprueba que PULSO no esté activo, que no haya recuperaciones pendientes y que el inicio sea de esa copia. Borra el ejecutable y los archivos de datos conocidos. Conserva documentos, scripts y CSV. Eliminá esos archivos si ya no los necesitás.
-3. Alternativa manual si la política impide scripts: completá el primer paso, verificá que `pendientes.txt` esté vacío o ausente y eliminá el ejecutable, sus datos en `%LOCALAPPDATA%\PULSO` y el paquete extraído. Si cambiaste otras aplicaciones desde Configuración, revertí esos cambios allí.
+3. Alternativa manual si la política impide scripts: completá el primer paso, verificá que los dos diarios estén vacíos o ausentes y eliminá el ejecutable, sus datos en `%LOCALAPPDATA%\PULSO-Alpha` y el paquete extraído. Si cambiaste otras aplicaciones desde Configuración, revertí esos cambios allí.
 
 ## Compilación desde el proyecto fuente
 

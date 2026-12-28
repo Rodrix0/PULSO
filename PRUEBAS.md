@@ -1,4 +1,12 @@
-# PULSO · Evidencia de fase 1
+# PULSO · Evidencia de pruebas
+
+## 0.2.0-alpha.1 · CPU y energía
+
+- Las pruebas automáticas cubren alimentación por batería, corriente, estados inciertos, cargas interrumpidas, histéresis y persistencia de permisos. También se mantienen las pruebas de RAM.
+- La prueba de escritorio usa únicamente un proceso hijo de prueba. Con la fuente real en batería se inyectaron muestras sintéticas de CPU del 3 % en el clasificador. Se verificó la espera de 30 s con reloj sintético, simulación sin cambios, activación real de EcoQoS, restauración al comunicar el foco y recuperación desde el diario. La prueba incluye verificación de omisión en corriente si se ejecuta con el cargador conectado.
+- Quedan pendientes la desconexión y reconexión física del cargador, suspensión real, pruebas prolongadas de autonomía y tiempos de respuesta, además de repetir las mediciones globales y de reposo para esta versión.
+
+## Referencia de la fase 1 · 0.1.0
 
 ## Reposo en bandeja
 

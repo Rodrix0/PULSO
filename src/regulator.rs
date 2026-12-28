@@ -1,4 +1,5 @@
 use crate::{
+    energy::{self, Demand, Source},
     monitor::{self, Id, Owned, Row},
     store::Store,
 };
@@ -167,25 +168,81 @@ struct Change {
     handle: Option<Owned>,
 }
 
-fn restore(h: HANDLE) -> bool {
-    match priority(h) {
-        Some(MEMORY_PRIORITY_BELOW_NORMAL) => set(h, MEMORY_PRIORITY_NORMAL),
-        Some(_) => true, // otra aplicación ya cambió la prioridad
-        None => false,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Rule {
+    #[default]
+    Memory,
+    Eco,
+}
+impl Rule {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Memory => "pendientes.txt",
+            Self::Eco => "eco-pendientes.txt",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "RAM",
+            Self::Eco => "EcoQoS",
+        }
+    }
+    fn permitted(self, s: &Store, path: &str) -> bool {
+        s.allowed.contains(path) && (self == Self::Memory || s.eco.contains(path))
+    }
+    fn available(self, h: HANDLE) -> bool {
+        match self {
+            Self::Memory => priority(h) == Some(MEMORY_PRIORITY_NORMAL),
+            Self::Eco => energy::automatic(h),
+        }
+    }
+    fn applied(self, h: HANDLE) -> Option<bool> {
+        match self {
+            Self::Memory => priority(h).map(|p| p == MEMORY_PRIORITY_BELOW_NORMAL),
+            Self::Eco => energy::applied(h),
+        }
+    }
+    fn apply(self, h: HANDLE) -> bool {
+        self.available(h)
+            && match self {
+                Self::Memory => set(h, MEMORY_PRIORITY_BELOW_NORMAL),
+                Self::Eco => Source::read() == Source::Battery && energy::set(h, true),
+            }
+    }
+    fn restore(self, h: HANDLE) -> bool {
+        match self.applied(h) {
+            Some(true) => match self {
+                Self::Memory => set(h, MEMORY_PRIORITY_NORMAL),
+                Self::Eco => energy::set(h, false),
+            },
+            Some(_) => true, // otra aplicación ya cambió la prioridad
+            None => false,
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Regulator {
+    rule: Rule,
     changes: HashMap<Id, Change>,
     pub fault: bool,
 }
 impl Regulator {
+    pub fn retain_demand(&mut self, s: &Store, demand: &Demand) {
+        self.release(s, |id, _| !demand.ready(id));
+    }
+    pub fn eco() -> Self {
+        Self {
+            rule: Rule::Eco,
+            ..Self::default()
+        }
+    }
     pub fn count(&self) -> usize {
         self.changes.len()
     }
     fn save(&self, s: &Store) -> bool {
         s.journal(
+            self.rule.file(),
             self.changes
                 .iter()
                 .filter(|(_, v)| v.handle.is_some())
@@ -194,12 +251,14 @@ impl Regulator {
         .is_ok()
     }
     pub fn recover(&mut self, s: &Store) -> bool {
-        let Ok(items) = s.pending() else { return false };
+        let Ok(items) = s.pending(self.rule.file()) else {
+            return false;
+        };
         if items.is_empty() {
             return true;
         }
         for (id, path) in items {
-            if !s.allowed.contains(&path) || !candidate(&path) {
+            if !self.rule.permitted(s, &path) || !candidate(&path) {
                 return false;
             }
             let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id.pid) } {
@@ -210,7 +269,7 @@ impl Regulator {
             let Some((born, _)) = monitor::times(h.0) else {
                 return false;
             };
-            if born != id.born || priority(h.0).is_some_and(|p| p != MEMORY_PRIORITY_BELOW_NORMAL) {
+            if born != id.born || self.rule.applied(h.0) == Some(false) {
                 continue;
             }
             let Some(h) = open(id, &path, true) else {
@@ -255,7 +314,7 @@ impl Regulator {
                 return true;
             }
             let action = if let Some(h) = &v.handle {
-                if !ended && !restore(h.0) {
+                if !ended && !self.rule.restore(h.0) {
                     failed = true;
                     return true;
                 }
@@ -268,7 +327,12 @@ impl Regulator {
             } else {
                 "Simulación · restauraría"
             };
-            s.log(&format!("{action} · {} · {}", id.pid, v.path));
+            s.log(&format!(
+                "{} · {action} · {} · {}",
+                self.rule.name(),
+                id.pid,
+                v.path
+            ));
             false
         });
         if dirty && !self.save(s) {
@@ -280,7 +344,7 @@ impl Regulator {
         self.fault |= failed;
     }
 
-    pub fn regulate(&mut self, s: &Store, rows: &[Row], live: bool) {
+    pub fn regulate(&mut self, s: &Store, rows: &[Row], live: bool, demand: Option<&Demand>) {
         if self.fault || s.allowed.is_empty() {
             self.reset(s);
             return;
@@ -291,11 +355,16 @@ impl Regulator {
             return;
         }
         let front = rows.iter().find(|r| r.id.pid == fg).map(|r| &r.path);
+        if self.rule == Rule::Eco && (front.is_none() || demand.is_none()) {
+            self.reset(s);
+            return;
+        }
         let ui = monitor::windows_with_ui();
         let targets = rows
             .iter()
             .filter(|r| {
-                s.allowed.contains(&r.path)
+                self.rule.permitted(s, &r.path)
+                    && demand.is_none_or(|d| d.ready(r.id))
                     && fg != r.id.pid
                     && front != Some(&r.path)
                     && r.window
@@ -305,14 +374,17 @@ impl Regulator {
             .collect::<Vec<_>>();
         self.release(s, |id, _| !targets.iter().any(|r| r.id == id));
         for r in targets {
-            if self.fault || self.changes.contains_key(&r.id) || !eligible(r) {
+            if self.fault
+                || self.changes.contains_key(&r.id)
+                || !open(r.id, &r.path, false).is_some_and(|h| self.rule.available(h.0))
+            {
                 continue;
             }
             let handle = if live {
                 let Some(h) = open(r.id, &r.path, true) else {
                     continue;
                 };
-                if priority(h.0) != Some(MEMORY_PRIORITY_NORMAL) {
+                if !self.rule.available(h.0) {
                     continue;
                 }
                 Some(h)
@@ -333,10 +405,10 @@ impl Regulator {
                 break;
             }
             let changed = monitor::foreground() == fg
-                && self.changes[&r.id].handle.as_ref().is_none_or(|h| {
-                    priority(h.0) == Some(MEMORY_PRIORITY_NORMAL)
-                        && set(h.0, MEMORY_PRIORITY_BELOW_NORMAL)
-                });
+                && self.changes[&r.id]
+                    .handle
+                    .as_ref()
+                    .is_none_or(|h| self.rule.apply(h.0));
             if !changed {
                 self.changes.remove(&r.id);
                 if live && !self.save(s) {
@@ -349,7 +421,12 @@ impl Regulator {
             } else {
                 "Simulación · aplicaría"
             };
-            s.log(&format!("{action} 5 → 4 · {} · {}", r.id.pid, r.path));
+            s.log(&format!(
+                "{} · {action} · {} · {}",
+                self.rule.name(),
+                r.id.pid,
+                r.path
+            ));
         }
     }
 }
@@ -378,7 +455,7 @@ mod tests {
         assert_eq!(priority(h), Some(MEMORY_PRIORITY_NORMAL));
         assert!(set(h, MEMORY_PRIORITY_BELOW_NORMAL));
         let read = priority(h);
-        assert!(restore(h));
+        assert!(Rule::Memory.restore(h));
         assert_eq!(read, Some(MEMORY_PRIORITY_BELOW_NORMAL));
         assert_eq!(priority(h), Some(MEMORY_PRIORITY_NORMAL));
     }

@@ -50,6 +50,21 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CLOSE => a.hide(),
             WM_PAINT => a.paint(),
             WM_TIMER => a.tick(wp.0),
+            WM_POWERBROADCAST => {
+                match wp.0 as u32 {
+                    PBT_APMSUSPEND
+                    | PBT_APMRESUMEAUTOMATIC
+                    | PBT_APMRESUMESUSPEND
+                    | PBT_APMRESUMECRITICAL => {
+                        a.engine.reset();
+                        a.engine.power_changed();
+                    }
+                    PBT_APMPOWERSTATUSCHANGE => a.engine.power_changed(),
+                    _ => return None,
+                }
+                a.view.invalidate();
+                return Some(LRESULT(1));
+            }
             WM_COMMAND => a.action(wp.0 & 0xffff),
             WM_QUERYENDSESSION => {
                 a.engine.reset();
@@ -61,7 +76,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             OPEN => a.action(SHOW),
             FOCUS => {
-                a.engine.reg.focus(&a.engine.store, wp.0 as u32);
+                a.engine.focus(wp.0 as u32);
             }
             TRAY => match lp.0 as u32 {
                 WM_LBUTTONUP => a.action(SHOW),
@@ -90,7 +105,7 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("No se encontró LocalAppData")?)
-            .join("PULSO");
+            .join("PULSO-Alpha");
         let engine = Engine::new(Store::load(root).map_err(|e| e.to_string())?)?;
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(err)?.0);
         let icon = icon().map_err(err)?;

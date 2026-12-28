@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod energy;
 mod engine;
 mod integration;
 mod monitor;

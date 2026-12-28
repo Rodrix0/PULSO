@@ -209,20 +209,20 @@ impl View {
             fill(rect(0, 0, WIDTH, HEIGHT), 0xf2f5f7);
             fill(rect(0, 0, WIDTH, 62), ink);
             text(rect(24, 0, 126, 60), "PULSO", 2, 0xffffff);
-            let mode = if e.reg.fault {
+            let mode = if e.fault() {
                 "ERROR · revisar registro"
             } else if e.paused {
                 "EN PAUSA"
             } else if e.live {
                 "MODO REAL"
             } else {
-                "SIMULACIÓN"
+                "SIMULACIÓN · ALFA"
             };
             text(
                 rect(152, 2, 216, 58),
                 mode,
                 1,
-                if e.live || e.reg.fault {
+                if e.live || e.fault() {
                     0xffc078
                 } else {
                     0x79ebd1
@@ -234,9 +234,10 @@ impl View {
                 e.alert.clone()
             } else {
                 format!(
-                    "{}     ·     {} en regulación",
+                    "{}  ·  RAM {}  ·  Eco {}",
                     e.pressure.label(),
-                    e.reg.count()
+                    e.reg.count(),
+                    e.eco.count()
                 )
             };
             text(rect(376, 2, 362, 58), &status, 0, 0xffffff);
@@ -287,6 +288,7 @@ impl View {
                 text(rect(24, 215, 712, 34), hint, 1, ink);
             }
             fill(rect(24, 528, 712, 1), 0xd7e3e8);
+            text(rect(500, 484, 236, 34), e.source.label(), 1, teal);
             let _ = BitBlt(
                 target,
                 0,
