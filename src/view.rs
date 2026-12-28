@@ -15,6 +15,8 @@ pub const ALLOWED: usize = 11;
 pub const STARTUP: usize = 12;
 pub const SECURITY: usize = 13;
 pub const LOG: usize = 14;
+pub const PROFILES: usize = 15;
+pub const RULE: usize = 27;
 pub const PRIMARY: usize = 20;
 pub const SECONDARY: usize = 21;
 pub const PAUSE: usize = 22;
@@ -74,13 +76,15 @@ impl View {
         let mut controls = Vec::new();
         let list = unsafe {
             for (id, name, x, y, width) in [
-                (PROCESSES, "Procesos", 24, 174, 134),
-                (ALLOWED, "Autorizadas", 168, 174, 134),
-                (STARTUP, "Inicio", 312, 174, 134),
-                (SECURITY, "Seguridad", 456, 174, 134),
-                (LOG, "Registro", 600, 174, 136),
+                (PROCESSES, "Procesos", 24, 174, 112),
+                (ALLOWED, "Autorizadas", 144, 174, 112),
+                (STARTUP, "Inicio", 264, 174, 112),
+                (SECURITY, "Seguridad", 384, 174, 112),
+                (LOG, "Registro", 504, 174, 112),
+                (PROFILES, "Perfiles", 624, 174, 112),
                 (PRIMARY, "", 24, 484, 224),
                 (SECONDARY, "", 260, 484, 225),
+                (RULE, "", 497, 484, 239),
                 (PAUSE, "Pausar", 24, 540, 125),
                 (MODE, "Activar modo real", 160, 540, 212),
                 (HIDE, "A la bandeja", 474, 540, 128),
@@ -216,10 +220,10 @@ impl View {
             } else if e.live {
                 "MODO REAL"
             } else {
-                "SIMULACIÓN · ALFA"
+                "SIMULACIÓN · RC.1"
             };
             text(
-                rect(152, 2, 216, 58),
+                rect(152, 4, 222, 27),
                 mode,
                 1,
                 if e.live || e.fault() {
@@ -227,6 +231,12 @@ impl View {
                 } else {
                     0x79ebd1
                 },
+            );
+            text(
+                rect(152, 30, 222, 26),
+                e.store.profile().label(),
+                1,
+                0xffffff,
             );
             let status = if e.paused {
                 "Monitor detenido".into()
@@ -275,7 +285,7 @@ impl View {
                 }
             }
             fill(
-                rect(24 + (page - PROCESSES) as i32 * 144, 209, 134, 3),
+                rect(24 + (page - PROCESSES) as i32 * 120, 209, 112, 3),
                 teal,
             );
             if page == PROCESSES {
@@ -288,7 +298,9 @@ impl View {
                 text(rect(24, 215, 712, 34), hint, 1, ink);
             }
             fill(rect(24, 528, 712, 1), 0xd7e3e8);
-            text(rect(500, 484, 236, 34), e.source.label(), 1, teal);
+            if page != ALLOWED {
+                text(rect(500, 484, 236, 34), e.source.label(), 1, teal);
+            }
             let _ = BitBlt(
                 target,
                 0,

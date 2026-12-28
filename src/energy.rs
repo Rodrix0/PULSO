@@ -1,5 +1,6 @@
 use crate::{
     monitor::{Id, Row},
+    profile::Trigger,
     store::Store,
 };
 use std::{collections::HashMap, time::Duration};
@@ -13,13 +14,18 @@ pub enum Source {
     #[default]
     Unknown,
     Battery,
+    Saver,
     Plugged,
 }
 impl Source {
     fn decode(s: SYSTEM_POWER_STATUS) -> Self {
         match s.ACLineStatus {
             1 => Self::Plugged,
-            0 if s.BatteryFlag & (128 | 8) == 0 => Self::Battery,
+            0 if s.BatteryFlag & (128 | 8) == 0 => match s.SystemStatusFlag {
+                0 => Self::Battery,
+                1 => Self::Saver,
+                _ => Self::Unknown,
+            },
             _ => Self::Unknown,
         }
     }
@@ -34,6 +40,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Self::Battery => "Batería",
+            Self::Saver => "Ahorro de Windows",
             Self::Plugged => "Enchufado",
             Self::Unknown => "Energía desconocida",
         }
@@ -89,7 +96,7 @@ struct Load {
     active: bool,
 }
 impl Load {
-    fn update(&mut self, now: Duration, cpu: f64) {
+    fn update(&mut self, now: Duration, cpu: f64, rule: Trigger) {
         if self
             .last
             .is_some_and(|t| now.saturating_sub(t) > Duration::from_secs(7))
@@ -97,10 +104,11 @@ impl Load {
             *self = Self::default();
         }
         self.last = Some(now);
+        let (cutoff, seconds) = rule.threshold();
         let (condition, dwell) = if self.active {
             (cpu < 1., 20)
         } else {
-            (cpu >= 2., 30)
+            (cpu >= cutoff, seconds)
         };
         if !condition {
             self.since = None
@@ -131,7 +139,14 @@ impl Demand {
         self.0
             .retain(|id, _| rows.iter().any(|r| r.id == *id && r.path != front.path));
     }
-    pub fn sample(&mut self, now: Duration, store: &Store, rows: &[Row], pid: u32) {
+    pub fn sample(
+        &mut self,
+        now: Duration,
+        store: &Store,
+        rows: &[Row],
+        pid: u32,
+        system_busy: bool,
+    ) {
         let Some(front) = rows.iter().find(|r| r.id.pid == pid) else {
             self.clear();
             return;
@@ -139,12 +154,16 @@ impl Demand {
         let mut old = std::mem::take(&mut self.0);
         for row in rows {
             if row.window
+                && !row.busy_io
                 && row.path != front.path
-                && store.eco.contains(&row.path)
+                && let Some(rule) = store.trigger(&row.path)
                 && let Some(cpu) = row.cpu
             {
                 let mut load = old.remove(&row.id).unwrap_or_default();
-                load.update(now, cpu);
+                if !system_busy && !load.active {
+                    continue;
+                }
+                load.update(now, cpu, rule);
                 self.0.insert(row.id, load);
             }
         }
@@ -154,6 +173,19 @@ impl Demand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn defer_to_windows_saver() {
+        for (flag, expected) in [(1, Source::Saver), (2, Source::Unknown)] {
+            assert_eq!(
+                Source::decode(SYSTEM_POWER_STATUS {
+                    ACLineStatus: 0,
+                    SystemStatusFlag: flag,
+                    ..Default::default()
+                }),
+                expected
+            );
+        }
+    }
     #[test]
     fn battery_only_when_certain() {
         for (ac, flag, expected) in [
@@ -180,7 +212,7 @@ mod tests {
     fn sustained_cpu_with_hysteresis() {
         let mut v = Load::default();
         let mut step = |t, cpu| {
-            v.update(Duration::from_secs(t), cpu);
+            v.update(Duration::from_secs(t), cpu, Trigger::Normal);
             v.active
         };
         for t in (0..30).step_by(5) {
@@ -197,14 +229,26 @@ mod tests {
     fn interruptions_cancel_demand() {
         let mut v = Load::default();
         for t in (0..30).step_by(5) {
-            v.update(Duration::from_secs(t), 4.);
+            v.update(Duration::from_secs(t), 4., Trigger::Normal);
         }
-        v.update(Duration::from_secs(30), 1.99);
+        v.update(Duration::from_secs(30), 1.99, Trigger::Normal);
         for t in (35..65).step_by(5) {
-            v.update(Duration::from_secs(t), 4.);
+            v.update(Duration::from_secs(t), 4., Trigger::Normal);
         }
         assert!(!v.active);
-        v.update(Duration::from_secs(80), 4.);
+        v.update(Duration::from_secs(80), 4., Trigger::Normal);
         assert!(!v.active);
+    }
+    #[test]
+    fn early_rule_is_sustained_and_restores() {
+        let mut v = Load::default();
+        for t in [0, 5, 10] {
+            v.update(Duration::from_secs(t), 1.5, Trigger::Early);
+            assert_eq!(v.active, t == 10);
+        }
+        for t in [15, 20, 25, 30, 35] {
+            v.update(Duration::from_secs(t), 0.99, Trigger::Early);
+            assert_eq!(v.active, t < 35);
+        }
     }
 }

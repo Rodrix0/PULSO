@@ -33,6 +33,9 @@ pub struct Row {
     pub cpu: Option<f64>,
     pub mib: f64,
     pub window: bool,
+    pub footprint: crate::policy::Footprint,
+    pub busy_io: bool,
+    io: Option<u64>,
     ticks: u64,
 }
 
@@ -144,7 +147,13 @@ pub fn sensitive(name: &str) -> bool {
     .any(|s| n.contains(s))
 }
 
-fn read_row(pid: u32, ui: &HashSet<u32>, old: &HashMap<Id, u64>, dt: u64) -> Option<Row> {
+fn read_row(
+    pid: u32,
+    ui: &HashSet<u32>,
+    old: &HashMap<Id, Row>,
+    dt: u64,
+    total_mib: f64,
+) -> Option<Row> {
     let h = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     let (born, t) = times(h.0)?;
     let id = Id { pid, born };
@@ -157,13 +166,31 @@ fn read_row(pid: u32, ui: &HashSet<u32>, old: &HashMap<Id, u64>, dt: u64) -> Opt
     let cpu = old
         .get(&id)
         .filter(|_| dt > 0)
-        .map(|v| (100. * t.saturating_sub(*v) as f64 / dt as f64).min(100.));
+        .map(|v| (100. * t.saturating_sub(v.ticks) as f64 / dt as f64).min(100.));
+    let mib = mem.WorkingSetSize as f64 / 1048576.;
+    let previous = old.get(&id);
+    let mut footprint = previous.map(|r| r.footprint).unwrap_or_default();
+    footprint.observe(mib, total_mib);
+    let mut counters = IO_COUNTERS::default();
+    let io = (ui.contains(&pid) && unsafe { GetProcessIoCounters(h.0, &mut counters) }.is_ok())
+        .then(|| {
+            counters
+                .ReadTransferCount
+                .saturating_add(counters.WriteTransferCount)
+        });
+    // No intervenir sin una referencia válida o durante transferencias de datos.
+    let busy_io = io
+        .zip(previous.and_then(|r| r.io))
+        .is_none_or(|(a, b)| a != b);
     Some(Row {
         id,
         name,
         path,
         cpu,
-        mib: mem.WorkingSetSize as f64 / 1048576.,
+        mib,
+        footprint,
+        io,
+        busy_io,
         window: ui.contains(&pid),
         ticks: t,
     })
@@ -207,7 +234,7 @@ impl Monitor {
     }
 
     pub fn scan(&mut self) {
-        let old = self.rows.drain(..).map(|p| (p.id, p.ticks)).collect();
+        let old = self.rows.drain(..).map(|p| (p.id, p)).collect();
         let ui = windows_with_ui();
         let now = self.last.unwrap_or_default().0;
         let dt = now.saturating_sub(self.scan_time);
@@ -229,7 +256,7 @@ impl Monitor {
                     .unwrap_or(p.szExeFile.len());
                 if p.th32ProcessID > 4
                     && !sensitive(&String::from_utf16_lossy(&p.szExeFile[..len]))
-                    && let Some(row) = read_row(p.th32ProcessID, &ui, &old, dt)
+                    && let Some(row) = read_row(p.th32ProcessID, &ui, &old, dt, self.total * 1024.)
                 {
                     self.rows.push(row);
                 }

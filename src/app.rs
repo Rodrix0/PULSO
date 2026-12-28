@@ -2,6 +2,7 @@ use crate::{
     engine::Engine,
     integration::{self, wide},
     monitor::{self, Id},
+    profile::{Preference, Profile},
     regulator,
     view::*,
 };
@@ -87,11 +88,12 @@ impl App {
             self.show();
         }
     }
-    pub fn show(&self) {
+    pub fn show(&mut self) {
         unsafe {
             let _ = ShowWindow(self.view.window, SW_RESTORE);
             let _ = SetForegroundWindow(self.view.window);
         }
+        self.tick(CLOCK);
     }
     pub fn hide(&self) {
         unsafe {
@@ -157,7 +159,9 @@ impl App {
                     } else {
                         "Fondo"
                     };
-                    let mark = if e.store.allowed.contains(&row.path) {
+                    let mark = if e.eco.holds(row.id.pid) {
+                        if e.live { "Eco" } else { "Sim" }
+                    } else if e.store.allowed.contains(&row.path) {
                         "Sí"
                     } else {
                         "·"
@@ -200,7 +204,7 @@ impl App {
                         } else {
                             "RAM"
                         };
-                        format!("  {mode:10}  {p}")
+                        format!("  {mode:10}  {:10}  {p}", e.store.preference(p).label())
                     })
                     .collect();
                 if rows.is_empty() {
@@ -209,7 +213,7 @@ impl App {
                     );
                 }
                 (
-                    "EcoQoS opcional · solo con batería y CPU de al menos 2 % durante 30 s en segundo plano",
+                    "Permisos       ·       Regla de Personalizado       ·       Ruta autorizada",
                     "Revocar esta ruta",
                     "Configurar EcoQoS…",
                 )
@@ -230,6 +234,34 @@ impl App {
                 rows = self.security.clone();
                 ("Estado de seguridad · solo lectura", "Consultar", "")
             }
+            PROFILES => {
+                for p in Profile::ALL {
+                    let current = p == e.store.profile();
+                    if current {
+                        sel = Some(rows.len());
+                    }
+                    rows.push(format!(
+                        " {} {:14}  {}",
+                        if current { "✓" } else { " " },
+                        p.label(),
+                        p.description()
+                    ));
+                }
+                rows.push(String::new());
+                rows.push(
+                    "   EcoQoS requiere batería, permiso por ruta y carga de CPU sostenida.".into(),
+                );
+                rows.push("   La RAM solo se regula si supera el 88 % durante 20 segundos.".into());
+                rows.push(
+                    "   Al cambiar de perfil se restaura el estado y se vuelve a simulación."
+                        .into(),
+                );
+                (
+                    "Seleccioná un perfil · la marca indica el perfil guardado",
+                    "Aplicar perfil",
+                    "Reglas por aplicación",
+                )
+            }
             _ => {
                 rows = e.store.history();
                 if rows.is_empty() {
@@ -245,6 +277,14 @@ impl App {
         self.hint = title.into();
         self.view.button(PRIMARY, first);
         self.view.button(SECONDARY, second);
+        self.view.button(
+            RULE,
+            if self.page == ALLOWED {
+                "Regla personal…"
+            } else {
+                ""
+            },
+        );
         self.view
             .button(PAUSE, if e.paused { "Reanudar" } else { "Pausar" });
         self.view.button(
@@ -378,7 +418,7 @@ impl App {
             return;
         }
         let ask = format!(
-            "¿{action} EcoQoS para esta aplicación?\n\n{path}\n\nSolo en batería, tras 30 s en segundo plano con CPU ≥ 2 %. En modo real Windows podrá reducir su rendimiento. Evitá aplicaciones de audio, vídeo, juegos o trabajo sensible a la latencia. El permiso de RAM se conserva."
+            "¿{action} EcoQoS para esta aplicación?\n\n{path}\n\nSolo en batería y según el perfil elegido. En modo real Windows podrá reducir su rendimiento. Evitá aplicaciones de audio, vídeo, juegos o trabajo sensible a la latencia. El permiso de RAM se conserva."
         );
         if self.dialog(&ask, true) {
             if self.engine.store.toggle_eco(&path).is_ok() {
@@ -389,8 +429,81 @@ impl App {
         }
         self.tick(CLOCK);
     }
+    fn changed_policy(&mut self, result: std::io::Result<()>) {
+        self.notify(NIM_MODIFY);
+        if let Err(e) = result {
+            self.dialog(&format!("No se pudo aplicar el cambio. {e}"), false);
+        }
+        self.tick(CLOCK);
+    }
+    fn edit_rule(&mut self) {
+        let Some(path) = self
+            .engine
+            .store
+            .allowed
+            .iter()
+            .nth(self.view.selected())
+            .cloned()
+        else {
+            self.dialog("Seleccioná una ruta autorizada.", false);
+            return;
+        };
+        if !self.reset() {
+            return;
+        }
+        let choice = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                w!("Solo en Personalizado · requiere los permisos correspondientes"),
+            );
+            for (i, p) in Preference::ALL.iter().enumerate() {
+                let flags = if self.engine.store.preference(&path) == *p {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | flags,
+                    i + 1,
+                    PCWSTR(wide(p.explanation()).as_ptr()),
+                );
+            }
+            let mut pos = RECT::default();
+            let _ = GetWindowRect(self.view.window, &mut pos);
+            let selection = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY,
+                pos.left + scale(136),
+                pos.top + scale(325),
+                None,
+                self.view.window,
+                None,
+            )
+            .0;
+            let _ = DestroyMenu(menu);
+            selection
+        };
+        if let Some(&pref) = Preference::ALL.get(choice.wrapping_sub(1) as usize) {
+            let result = self.engine.configure(&path, pref);
+            self.changed_policy(result);
+        } else {
+            self.tick(CLOCK);
+        }
+    }
     fn primary(&mut self) {
         match self.page {
+            PROFILES => {
+                if let Some(&p) = Profile::ALL.get(self.view.selected()) {
+                    let result = self.engine.select_profile(p);
+                    self.changed_policy(result);
+                } else {
+                    self.dialog("Seleccioná uno de los cuatro perfiles.", false);
+                }
+            }
             PROCESSES | ALLOWED => self.permission(),
             STARTUP => {
                 if integration::toggle_startup() {
@@ -417,7 +530,7 @@ impl App {
     }
     pub fn action(&mut self, id: usize) {
         match id {
-            PROCESSES..=LOG => self.page = id,
+            PROCESSES..=PROFILES => self.page = id,
             SHOW => self.show(),
             HIDE => {
                 self.hide();
@@ -457,7 +570,7 @@ impl App {
                 if self.engine.live{
                     self.engine.live=false;
                     self.engine.store.log("Simulación");
-                }else if !self.engine.fault() && self.dialog("¿Activar el modo real hasta salir de PULSO?\n\nRAM: prioridad reducida si se supera el 88 % durante 20 s.\nEcoQoS: solo con permiso adicional, en batería y con CPU ≥ 2 % durante 30 s en segundo plano.\n\nLas aplicaciones podrían tardar más en responder. Revisá primero el registro de simulación.",true){
+                }else if !self.engine.fault() && self.dialog(&format!("¿Activar el modo real con el perfil {}?\n\n{}\n\nSolo se consideran aplicaciones autorizadas en segundo plano. EcoQoS requiere permiso adicional y batería. Las aplicaciones reguladas podrían tardar más en responder.",self.engine.store.profile().label(),self.engine.store.profile().description()),true){
                     self.engine.live=true;
                     self.engine.store.log("Modo real");
                 }
@@ -467,6 +580,8 @@ impl App {
             PRIMARY => self.primary(),
             SECONDARY if self.page == PROCESSES => self.cpu_sort = !self.cpu_sort,
             SECONDARY if self.page == ALLOWED => self.eco_permission(),
+            SECONDARY if self.page == PROFILES => self.page = ALLOWED,
+            RULE if self.page == ALLOWED => self.edit_rule(),
             SECONDARY if self.page == STARTUP => {
                 if !integration::settings() {
                     self.dialog("Abrí Configuración > Aplicaciones > Inicio.", false);

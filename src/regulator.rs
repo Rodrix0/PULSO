@@ -1,6 +1,7 @@
 use crate::{
     energy::{self, Demand, Source},
     monitor::{self, Id, Owned, Row},
+    profile::Profile,
     store::Store,
 };
 use std::{
@@ -157,8 +158,59 @@ fn open(id: Id, path: &str, write: bool) -> Option<Owned> {
     Some(h)
 }
 
+// Protección adicional para rutas ya autorizadas. Nunca bloquea restauraciones.
+fn important(path: &str) -> bool {
+    let name = path
+        .rsplit('\\')
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    [
+        "setup",
+        "installer",
+        "unins",
+        "update",
+        "download",
+        "torrent",
+        "compiler",
+        "msbuild",
+        "ffmpeg",
+        "handbrake",
+        "mediaplayer",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+        || matches!(
+            name.as_str(),
+            "vlc.exe"
+                | "mpv.exe"
+                | "spotify.exe"
+                | "obs64.exe"
+                | "wmplayer.exe"
+                | "mpc-hc64.exe"
+                | "cargo.exe"
+                | "rustc.exe"
+                | "cmake.exe"
+                | "ninja.exe"
+                | "devenv.exe"
+                | "cl.exe"
+                | "dotnet.exe"
+                | "gcc.exe"
+                | "clang.exe"
+                | "curl.exe"
+                | "wget.exe"
+                | "aria2c.exe"
+                | "steam.exe"
+                | "firefox.exe"
+                | "chrome.exe"
+                | "msedge.exe"
+                | "brave.exe"
+                | "opera.exe"
+        )
+}
 pub fn eligible(r: &Row) -> bool {
     r.window
+        && !important(&r.path)
         && candidate(&r.path)
         && open(r.id, &r.path, false).is_some_and(|h| priority(h.0) == Some(MEMORY_PRIORITY_NORMAL))
 }
@@ -226,6 +278,7 @@ pub struct Regulator {
     rule: Rule,
     changes: HashMap<Id, Change>,
     pub fault: bool,
+    dirty: bool,
 }
 impl Regulator {
     pub fn retain_demand(&mut self, s: &Store, demand: &Demand) {
@@ -239,6 +292,9 @@ impl Regulator {
     }
     pub fn count(&self) -> usize {
         self.changes.len()
+    }
+    pub fn holds(&self, pid: u32) -> bool {
+        self.changes.keys().any(|id| id.pid == pid)
     }
     fn save(&self, s: &Store) -> bool {
         s.journal(
@@ -287,7 +343,10 @@ impl Regulator {
     }
     pub fn reset(&mut self, s: &Store) -> bool {
         self.release(s, |_, _| true);
-        self.changes.is_empty()
+        self.changes.is_empty() && !self.dirty
+    }
+    pub fn focus_path(&mut self, s: &Store, path: &str) {
+        self.release(s, |_, v| v.path == path);
     }
     pub fn focus(&mut self, s: &Store, pid: u32) {
         if self.changes.is_empty() {
@@ -302,7 +361,6 @@ impl Regulator {
         self.release(s, |_, v| pid == 0 || paths.contains(&v.path));
     }
     fn release(&mut self, s: &Store, mut should: impl FnMut(Id, &Change) -> bool) {
-        let mut dirty = false;
         let mut failed = false;
         self.changes.retain(|&id, v| {
             let ended = v.handle.as_ref().is_some_and(|h| {
@@ -318,7 +376,7 @@ impl Regulator {
                     failed = true;
                     return true;
                 }
-                dirty = true;
+                self.dirty = true;
                 if ended {
                     "Finalizó"
                 } else {
@@ -335,8 +393,9 @@ impl Regulator {
             ));
             false
         });
-        if dirty && !self.save(s) {
-            failed = true;
+        if self.dirty {
+            self.dirty = !self.save(s);
+            failed |= self.dirty;
         }
         if failed && !self.fault {
             s.log("Error al restaurar o actualizar el diario. Se suspenden nuevas intervenciones.");
@@ -355,25 +414,45 @@ impl Regulator {
             return;
         }
         let front = rows.iter().find(|r| r.id.pid == fg).map(|r| &r.path);
-        if self.rule == Rule::Eco && (front.is_none() || demand.is_none()) {
+        if front.is_none() || (self.rule == Rule::Eco && demand.is_none()) {
             self.reset(s);
             return;
         }
-        let ui = monitor::windows_with_ui();
-        let targets = rows
+        // La recuperación usa los permisos originales, incluso si el perfil nuevo
+        // no permite iniciar esta intervención.
+        let mut targets = rows
             .iter()
             .filter(|r| {
                 self.rule.permitted(s, &r.path)
+                    && match self.rule {
+                        Rule::Memory => s.memory(&r.path) && r.footprint.significant,
+                        Rule::Eco => s.trigger(&r.path).is_some(),
+                    }
                     && demand.is_none_or(|d| d.ready(r.id))
                     && fg != r.id.pid
                     && front != Some(&r.path)
                     && r.window
-                    && ui.contains(&r.id.pid)
+                    && !r.busy_io
+                    && !important(&r.path)
                     && candidate(&r.path)
             })
             .collect::<Vec<_>>();
         self.release(s, |id, _| !targets.iter().any(|r| r.id == id));
+        let limited = self.rule == Rule::Eco && s.profile() == Profile::Balanced;
+        if limited {
+            // Conservar la intervención elegible, evitando rotación entre muestras.
+            targets.sort_by(|a, b| {
+                b.cpu
+                    .unwrap_or_default()
+                    .total_cmp(&a.cpu.unwrap_or_default())
+                    .then_with(|| a.id.born.cmp(&b.id.born))
+                    .then_with(|| a.id.pid.cmp(&b.id.pid))
+            });
+        }
         for r in targets {
+            if limited && !self.changes.is_empty() {
+                break;
+            }
             if self.fault
                 || self.changes.contains_key(&r.id)
                 || !open(r.id, &r.path, false).is_some_and(|h| self.rule.available(h.0))
@@ -412,6 +491,7 @@ impl Regulator {
             if !changed {
                 self.changes.remove(&r.id);
                 if live && !self.save(s) {
+                    self.dirty = true;
                     self.fault = true;
                 }
                 continue;
@@ -435,7 +515,35 @@ impl Regulator {
 mod tests {
     use super::*;
     #[test]
+    fn retry_dirty_journal_before_exit() {
+        let base = std::env::temp_dir().join(format!("pulso-retry-{}", std::process::id()));
+        let store = Store::load(base.clone()).unwrap();
+        let mut reg = Regulator {
+            dirty: true,
+            ..Default::default()
+        };
+        let block = base.join("pendientes.txt.tmp");
+        std::fs::create_dir(&block).unwrap();
+        assert!(!reg.reset(&store));
+        assert!(reg.fault && reg.dirty);
+        std::fs::remove_dir(block).unwrap();
+        assert!(reg.reset(&store));
+        assert!(!reg.dirty && reg.fault);
+        assert!(store.pending("pendientes.txt").unwrap().is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn guards() {
+        for exe in [
+            "vlc.exe",
+            "MSBuild.exe",
+            "setup64.exe",
+            "Chrome.exe",
+            "Downloader.exe",
+            "obs64.exe",
+        ] {
+            assert!(important(exe));
+        }
         for path in [
             r"C:\Windows\notepad.exe",
             r"C:\Games\Riot Vanguard\vgc.exe",

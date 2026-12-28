@@ -43,6 +43,14 @@ try {
     if (!$verified){throw "No se encontro la ventana del proceso de prueba $($p.Id)"}
     if ([PulsoPrueba]::IsWindowVisible($win)){throw "No se pudo iniciar en la bandeja."}
     "Procesos consultados = $(Read-PulsoCount)"
+    # Mensajes locales a nuestra instancia, sin suspender ni cerrar Windows.
+    foreach($event in 4,18,7) {
+        $handled=[PulsoPrueba]::SendMessageW($win,536,$event,0)
+        if ($handled.ToInt32() -ne 1) {throw 'Fallo al gestionar energia'}
+    }
+    if ([PulsoPrueba]::SendMessageW($win,17,0,0).ToInt32() -ne 1){throw 'Fallo al consultar fin de sesion'}
+    $null=[PulsoPrueba]::SendMessageW($win,278,1,0)
+    "Suspension, reanudacion y consulta de cierre simuladas"
     if($Medir -ge 10){
         Start-Sleep -Seconds 10
         & (Join-Path $root "Medir.ps1") -Escenario Simulacion -Segundos $Medir
@@ -54,6 +62,16 @@ try {
     foreach ($page in 11,12,13,14,10){
         Send-PulsoCommand $page
         "Pagina $page = $(Read-PulsoCount)"
+    }
+    Send-PulsoCommand 15
+    $profiles=@('Equilibrado','Ahorro','Rendimiento','Personalizado')
+    $list=[PulsoPrueba]::GetDlgItem($win,40)
+    foreach($index in 1,2,3,0) {
+        $null=[PulsoPrueba]::SendMessageW($list,390,$index,0)
+        Send-PulsoCommand 20
+        $actual=Get-Content -LiteralPath (Join-Path $test 'PULSO-Alpha\perfil.txt') -Raw
+        if ($actual -cne $profiles[$index]) { throw "Perfil incorrecto en disco." }
+        "Perfil guardado = $actual"
     }
     if($Captura) {
         Add-Type -AssemblyName System.Drawing

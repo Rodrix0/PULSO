@@ -1,5 +1,73 @@
 # PULSO · Evidencia de pruebas
 
+## 0.2.0-rc.1 · Validación en corriente
+
+El [informe de la RC](CIERRE_FASE2.md) actualiza el alcance. Las secciones de versiones anteriores se conservan como registros históricos. La descarga de batería y la autonomía quedan fuera del criterio de cierre.
+
+Para reproducir las comprobaciones aisladas usá el proyecto fuente completo con Windows 11, Rust en PATH, Python 3.14, cargador conectado y PULSO cerrado. No requieren suspender o reiniciar Windows.
+
+```powershell
+.\Compilar.ps1 -Probar
+cargo test --release --locked -- --ignored --exact regulator::desktop_tests::controlled_app --nocapture
+cargo test --release --locked -- --ignored --exact regulator::desktop_tests::restart_after_exit
+python -B tests/Recuperacion.py aislada
+.\tests\Interfaz.ps1
+.\tests\Archivos.ps1
+```
+
+La prueba de escritorio realiza 24 ciclos de prioridad de memoria en un auxiliar propio con tiempo y presión simulados. En corriente no escribe EcoQoS. La comprobación aislada de Python inicia el ejecutable real con el diario de un escritor interrumpido y consulta la prioridad del auxiliar antes y después. Los mensajes de energía se envían solo a la ventana de ensayo.
+
+Las etapas físicas del banco requieren autorización por separado. `antes` inicia una sesión temporal en Rendimiento sin permisos y espera hasta 30 minutos. `comprobar` consulta esa misma instancia después de reanudar. `posterior` exige un arranque nuevo y abre el mismo perfil aislado, comprueba la simulación, los diarios y el perfil, y cierra la instancia. El banco no ordena transiciones físicas ni modifica el inicio automático.
+
+## 0.2.0-alpha.3 · Validación de fase 2
+
+La [auditoría y los resultados](FASE2.md) distinguen medición física, simulación y pruebas pendientes. La aplicación no incluye una vía para iniciar directamente en modo real.
+
+### Reproducción
+
+Con el equipo en una sesión interactiva de Windows, cerrá PULSO antes de cada prueba. Ejecutá cada comando por separado en PowerShell desde el repositorio, con Rust en el PATH. Reservá tiempo sin interacción para reposo y las series de carga. Las pruebas escriben en `mediciones` y `.tools`. Las de escritorio solo autorizan auxiliares propios.
+
+```powershell
+.\Compilar.ps1 -Probar
+.\tests\Archivos.ps1
+.\tests\Interfaz.ps1
+cargo test --release --locked -- --ignored --test-threads=1 --nocapture
+.\tests\Reposo.ps1 -Segundos 120 -Prolongado
+.\tests\Reposo.ps1 -Segundos 60 -Perfiles
+cargo build --release --locked --example carga
+.\target\release\examples\carga.exe --serie cpu
+.\target\release\examples\carga.exe --serie ram
+```
+
+- **Escritorio.** Tres pruebas sustantivas y dos funciones auxiliares. La prueba acotada hace crecer un proceso de Windows en tres pasos de 80 MiB. Solo el porcentaje global y el reloj de la política son sintéticos. La recuperación tras salida deliberada se hace sobre el auxiliar que conservó una prioridad de memoria reducida. Las señales de suspensión y reanudación se envían únicamente a la ventana del ensayo.
+- **Reposo.** El parámetro Prolongado mide primero la base durante el número indicado de segundos y después 3600 s de simulación. Perfiles mide una base y ocho bloques de la duración indicada, con confirmación del modo real exclusivamente en una instancia temporal, sin rutas autorizadas. Se registran bytes decimales, tiempo total de CPU y fracción del equipo por intervalo. Una tasa de descarga ausente queda en blanco.
+- **Carga.** Las series cpu y ram requieren cargador, al menos 12 procesadores lógicos y una sesión interactiva. El bloque 1 corre la misma carga sin motor. Los bloques 2–3 son Equilibrado, 4–5 Ahorro, 6–7 Personalizado y 8–9 Rendimiento. Ahorro y Rendimiento comienzan en real. En Personalizado A está protegida y B tiene la regla Ahorro. Para repetir solo los bloques 2 y 3 agregá `2 3` al final. Los resultados de una serie incompleta se conservan por separado. Ante pérdida de foco durante la carga o cambio de alimentación se interrumpe.
+- **RAM física.** Cerrá trabajos sensibles antes de reproducir. A mantiene 384 MiB, B es pequeña. El coordinador reserva 32 MiB por paso, como máximo 5632 MiB, y suelta la reserva después de la ventana de 30 s. Hay cortes por memoria física libre inferior a 1700 MiB, uso de 89,5 % o superior, margen de compromiso insuficiente, lecturas de 4096 páginas/s o más y demoras excesivas. Estos controles reducen el riesgo, pero la presión puede afectar transitoriamente a otras aplicaciones. No se vacían cachés ni conjuntos de trabajo. Si no se llega al umbral, se conserva el resultado incompleto sin elevar los límites.
+- **Batería.** La serie optativa `--serie bateria` está prevista para un momento de uso normal en batería. No se debe provocar una descarga para alcanzar un porcentaje. Se registran el estado de ahorro, el porcentaje y la potencia cuando el dato es válido. El banco corta al 20 %. Para evaluar ahorro se necesitan pares comparables y energía por unidad de trabajo, con brillo, carga y plan de energía estables.
+
+## 0.2.0-alpha.2 · Cuatro perfiles manuales
+
+El 27 de diciembre de 2026 se midieron 32 bloques en batería y cuatro repeticiones de control en la misma notebook Ryzen 7. Se utilizó el motor compilado en release con dos auxiliares, tres hilos de cálculo por auxiliar y una ventana principal. En Personalizado, A quedó protegida y B usó la regla Ahorro. Ambos permisos se limitaron a las rutas temporales de prueba.
+
+| Perfil | Mediana principal en ms, simulación → real | Trabajo de fondo real frente a simulación |
+| --- | ---: | ---: |
+| Equilibrado | 3,429 → 2,877 | −12,4 % |
+| Ahorro | 3,468 → 2,856 | −31,4 % |
+| Rendimiento | 3,308 → 3,411 | −0,2 % |
+| Personalizado | 3,443 → 2,819 | −12,9 % |
+
+La tabla usa las dos primeras rondas completas, con 39–32 % de batería. El ritmo base bajó al llegar al 30 %, incluso sin intervención. Entre el 30 y el 26 %, en dos pares por perfil contando las repeticiones, las medianas reales y simuladas difirieron menos de 0,01 ms en todos los perfiles. La causa sigue abierta. No se midieron energía, FPS ni reposo. Son resultados exploratorios de una carga sintética.
+
+Para repetir desde el código fuente, cerrá PULSO y usá una sesión de escritorio interactiva en batería, preferiblemente con suficiente carga para permanecer por encima del 30 %. Reservá unos 24 minutos. Se necesitan al menos 12 CPU lógicas. El banco cambia el foco entre sus ventanas y comprueba que las políticas vuelvan al estado automático. Se interrumpe si la batería baja al 20 %, si se conecta el cargador o si cambia el foco durante las mediciones.
+
+```powershell
+cargo run --release --locked --example carga -- --medir
+```
+
+Para repetir solo un intervalo, agregá por ejemplo `17 20` después de `--medir`. Cada ejecución crea un directorio independiente en `mediciones` con `bloques.csv`, `motor.csv` y `latencias.csv`. Los procesos de prueba usan un directorio temporal propio en `.tools`. Los porcentajes comparan el trabajo por segundo o la latencia en modo real frente a simulación para el mismo perfil.
+
+Se verificaron formato, Clippy, 15 pruebas Rust y la prueba de escritorio con un proceso auxiliar. Se comprobó la restauración al cambiar perfil y regla, los límites de autorización, el guardado de los cuatro perfiles en la interfaz y la eliminación de archivos de configuración en una carpeta temporal.
+
 ## 0.2.0-alpha.1 · CPU y energía
 
 - Las pruebas automáticas cubren alimentación por batería, corriente, estados inciertos, cargas interrumpidas, histéresis y persistencia de permisos. También se mantienen las pruebas de RAM.

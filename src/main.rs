@@ -5,6 +5,7 @@ mod engine;
 mod integration;
 mod monitor;
 mod policy;
+mod profile;
 mod regulator;
 mod runtime;
 mod store;

@@ -15,7 +15,7 @@ function Remove-PulsoFiles {
 [CmdletBinding(SupportsShouldProcess)]
 param([string]$folder,[string]$exe)
 Assert-PulsoRestored $folder
-foreach($name in 'pendientes.txt','pendientes.txt.tmp','eco-pendientes.txt','eco-pendientes.txt.tmp','permitidas.txt','permitidas.txt.tmp','acciones.log','anterior.log') {
+foreach($name in 'pendientes.txt','pendientes.txt.tmp','eco-pendientes.txt','eco-pendientes.txt.tmp','permitidas.txt','permitidas.txt.tmp','perfil.txt','perfil.txt.tmp','acciones.log','anterior.log') {
     $item=Join-Path $folder $name
     if ((Test-Path -LiteralPath $item -PathType Leaf) -and $PSCmdlet.ShouldProcess($item,"Borrar datos de PULSO")){
         Remove-Item -LiteralPath $item
