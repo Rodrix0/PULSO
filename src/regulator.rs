@@ -1,0 +1,388 @@
+use crate::{
+    monitor::{self, Id, Owned, Row},
+    store::Store,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    mem::size_of,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Security::*,
+        System::{
+            RemoteDesktop::ProcessIdToSessionId, SystemInformation::GetWindowsDirectoryW,
+            Threading::*,
+        },
+    },
+    core::BOOL,
+};
+
+pub fn candidate(path: &str) -> bool {
+    let p = path.to_lowercase();
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return false;
+    }
+    let system = String::from_utf16_lossy(&buf[..n]).to_lowercase();
+    p.as_bytes().get(1..3) == Some(b":\\")
+        && p.ends_with(".exe")
+        && !p.starts_with(&system)
+        && !monitor::sensitive(&p)
+        && ![
+            r"\windows\",
+            r"\windowsapps\",
+            r"\windows defender",
+            r"\programdata\",
+            r"\drivers\",
+            r"\driverstore\",
+            r"\system32\",
+            r"\syswow64\",
+            r"\temp\",
+            r"\pulso.exe",
+            "firewall",
+            "antimalware",
+            "antitamper",
+            "anti-tamper",
+            "\\steamapps\\",
+            "\\epic games\\",
+            "\\xboxgames\\",
+            "\\nvidia corporation\\",
+            "\\amd\\",
+            "\\intel\\",
+            "\\microsoft\\edgewebview\\",
+        ]
+        .iter()
+        .any(|s| p.contains(s))
+}
+
+fn session(pid: u32) -> Option<u32> {
+    let mut value = 0;
+    unsafe { ProcessIdToSessionId(pid, &mut value) }.ok()?;
+    Some(value)
+}
+
+fn user(h: HANDLE) -> Option<Box<[usize; 64]>> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(h, TOKEN_QUERY, &mut token) }.ok()?;
+    let token = Owned(token);
+    let mut buffer = Box::new([0usize; 64]);
+    let mut len = 0;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of::<[usize; 64]>() as u32,
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(buffer)
+}
+
+fn safe(h: HANDLE, id: Id, path: &str) -> Option<()> {
+    let me = std::process::id();
+    if id.pid == me
+        || !candidate(path)
+        || session(id.pid)? != session(me)?
+        || session(me)? == 0
+        || monitor::times(h)?.0 != id.born
+        || monitor::image(h)? != path
+    {
+        return None;
+    }
+    unsafe {
+        let mut critical = BOOL(1);
+        IsProcessCritical(h, &mut critical).ok()?;
+        let mut level = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
+        GetProcessInformation(
+            h,
+            ProcessProtectionLevelInfo,
+            (&mut level as *mut PROCESS_PROTECTION_LEVEL_INFORMATION).cast(),
+            size_of_val(&level) as u32,
+        )
+        .ok()?;
+        if critical.as_bool() || level.ProtectionLevel != PROTECTION_LEVEL_NONE {
+            return None;
+        }
+        let own = user(GetCurrentProcess())?;
+        let other = user(h)?;
+        // TOKEN_USER contiene punteros al interior de ambos búferes alineados.
+        EqualSid(
+            (*own.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            (*other.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+        )
+        .ok()
+    }
+}
+
+fn priority(h: HANDLE) -> Option<MEMORY_PRIORITY> {
+    let mut info = MEMORY_PRIORITY_INFORMATION::default();
+    unsafe {
+        GetProcessInformation(
+            h,
+            ProcessMemoryPriority,
+            (&mut info as *mut MEMORY_PRIORITY_INFORMATION).cast(),
+            size_of_val(&info) as u32,
+        )
+    }
+    .ok()?;
+    Some(info.MemoryPriority)
+}
+fn set(h: HANDLE, value: MEMORY_PRIORITY) -> bool {
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: value,
+    };
+    unsafe {
+        SetProcessInformation(
+            h,
+            ProcessMemoryPriority,
+            (&info as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            size_of_val(&info) as u32,
+        )
+    }
+    .is_ok()
+}
+
+fn open(id: Id, path: &str, write: bool) -> Option<Owned> {
+    let mut rights = PROCESS_QUERY_LIMITED_INFORMATION;
+    if write {
+        rights |= PROCESS_SET_INFORMATION;
+    }
+    let h = Owned(unsafe { OpenProcess(rights, false, id.pid) }.ok()?);
+    safe(h.0, id, path)?;
+    Some(h)
+}
+
+pub fn eligible(r: &Row) -> bool {
+    r.window
+        && candidate(&r.path)
+        && open(r.id, &r.path, false).is_some_and(|h| priority(h.0) == Some(MEMORY_PRIORITY_NORMAL))
+}
+
+struct Change {
+    path: String,
+    handle: Option<Owned>,
+}
+
+fn restore(h: HANDLE) -> bool {
+    match priority(h) {
+        Some(MEMORY_PRIORITY_BELOW_NORMAL) => set(h, MEMORY_PRIORITY_NORMAL),
+        Some(_) => true, // otra aplicación ya cambió la prioridad
+        None => false,
+    }
+}
+
+#[derive(Default)]
+pub struct Regulator {
+    changes: HashMap<Id, Change>,
+    pub fault: bool,
+}
+impl Regulator {
+    pub fn count(&self) -> usize {
+        self.changes.len()
+    }
+    fn save(&self, s: &Store) -> bool {
+        s.journal(
+            self.changes
+                .iter()
+                .filter(|(_, v)| v.handle.is_some())
+                .map(|(&id, v)| (id, v.path.as_str())),
+        )
+        .is_ok()
+    }
+    pub fn recover(&mut self, s: &Store) -> bool {
+        let Ok(items) = s.pending() else { return false };
+        if items.is_empty() {
+            return true;
+        }
+        for (id, path) in items {
+            if !s.allowed.contains(&path) || !candidate(&path) {
+                return false;
+            }
+            let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id.pid) } {
+                Ok(h) => Owned(h),
+                Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => continue,
+                Err(_) => return false,
+            };
+            let Some((born, _)) = monitor::times(h.0) else {
+                return false;
+            };
+            if born != id.born || priority(h.0).is_some_and(|p| p != MEMORY_PRIORITY_BELOW_NORMAL) {
+                continue;
+            }
+            let Some(h) = open(id, &path, true) else {
+                return false;
+            };
+            self.changes.insert(
+                id,
+                Change {
+                    path,
+                    handle: Some(h),
+                },
+            );
+        }
+        self.reset(s) && self.save(s)
+    }
+    pub fn reset(&mut self, s: &Store) -> bool {
+        self.release(s, |_, _| true);
+        self.changes.is_empty()
+    }
+    pub fn focus(&mut self, s: &Store, pid: u32) {
+        if self.changes.is_empty() {
+            return;
+        }
+        let paths: HashSet<_> = self
+            .changes
+            .iter()
+            .filter(|(id, _)| id.pid == pid)
+            .map(|(_, v)| v.path.clone())
+            .collect();
+        self.release(s, |_, v| pid == 0 || paths.contains(&v.path));
+    }
+    fn release(&mut self, s: &Store, mut should: impl FnMut(Id, &Change) -> bool) {
+        let mut dirty = false;
+        let mut failed = false;
+        self.changes.retain(|&id, v| {
+            let ended = v.handle.as_ref().is_some_and(|h| {
+                let mut code = 0;
+                unsafe { GetExitCodeProcess(h.0, &mut code) }.is_ok()
+                    && code != STILL_ACTIVE.0 as u32
+            });
+            if !ended && !should(id, v) {
+                return true;
+            }
+            let action = if let Some(h) = &v.handle {
+                if !ended && !restore(h.0) {
+                    failed = true;
+                    return true;
+                }
+                dirty = true;
+                if ended {
+                    "Finalizó"
+                } else {
+                    "Revisión y restauración"
+                }
+            } else {
+                "Simulación · restauraría"
+            };
+            s.log(&format!("{action} · {} · {}", id.pid, v.path));
+            false
+        });
+        if dirty && !self.save(s) {
+            failed = true;
+        }
+        if failed && !self.fault {
+            s.log("Error al restaurar o actualizar el diario. Se suspenden nuevas intervenciones.");
+        }
+        self.fault |= failed;
+    }
+
+    pub fn regulate(&mut self, s: &Store, rows: &[Row], live: bool) {
+        if self.fault || s.allowed.is_empty() {
+            self.reset(s);
+            return;
+        }
+        let fg = monitor::foreground();
+        if fg == 0 {
+            self.reset(s);
+            return;
+        }
+        let front = rows.iter().find(|r| r.id.pid == fg).map(|r| &r.path);
+        let ui = monitor::windows_with_ui();
+        let targets = rows
+            .iter()
+            .filter(|r| {
+                s.allowed.contains(&r.path)
+                    && fg != r.id.pid
+                    && front != Some(&r.path)
+                    && r.window
+                    && ui.contains(&r.id.pid)
+                    && candidate(&r.path)
+            })
+            .collect::<Vec<_>>();
+        self.release(s, |id, _| !targets.iter().any(|r| r.id == id));
+        for r in targets {
+            if self.fault || self.changes.contains_key(&r.id) || !eligible(r) {
+                continue;
+            }
+            let handle = if live {
+                let Some(h) = open(r.id, &r.path, true) else {
+                    continue;
+                };
+                if priority(h.0) != Some(MEMORY_PRIORITY_NORMAL) {
+                    continue;
+                }
+                Some(h)
+            } else {
+                None
+            };
+            self.changes.insert(
+                r.id,
+                Change {
+                    path: r.path.clone(),
+                    handle,
+                },
+            );
+            if live && !self.save(s) {
+                self.changes.remove(&r.id);
+                self.fault = true;
+                s.log("Error de escritura. Se suspenden nuevas intervenciones.");
+                break;
+            }
+            let changed = monitor::foreground() == fg
+                && self.changes[&r.id].handle.as_ref().is_none_or(|h| {
+                    priority(h.0) == Some(MEMORY_PRIORITY_NORMAL)
+                        && set(h.0, MEMORY_PRIORITY_BELOW_NORMAL)
+                });
+            if !changed {
+                self.changes.remove(&r.id);
+                if live && !self.save(s) {
+                    self.fault = true;
+                }
+                continue;
+            }
+            let action = if live {
+                "Aplicada"
+            } else {
+                "Simulación · aplicaría"
+            };
+            s.log(&format!("{action} 5 → 4 · {} · {}", r.id.pid, r.path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guards() {
+        for path in [
+            r"C:\Windows\notepad.exe",
+            r"C:\Games\Riot Vanguard\vgc.exe",
+            r"D:\Tools\EasyAntiCheat_EOS.exe",
+            r"D:\Battleye\test.exe",
+            r"C:\Program Files\Windows Defender\MsMpEng.exe",
+            r"\\host\share\app.exe",
+            r"C:\x\pulso.exe",
+        ] {
+            assert!(!candidate(path), "{path}");
+        }
+        assert!(candidate(r"C:\Program Files\Editor\texto.exe"));
+    }
+    #[test]
+    fn native_roundtrip_on_test_process_only() {
+        let h = unsafe { GetCurrentProcess() };
+        assert_eq!(priority(h), Some(MEMORY_PRIORITY_NORMAL));
+        assert!(set(h, MEMORY_PRIORITY_BELOW_NORMAL));
+        let read = priority(h);
+        assert!(restore(h));
+        assert_eq!(read, Some(MEMORY_PRIORITY_BELOW_NORMAL));
+        assert_eq!(priority(h), Some(MEMORY_PRIORITY_NORMAL));
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests;

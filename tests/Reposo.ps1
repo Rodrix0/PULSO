@@ -1,0 +1,136 @@
+param([ValidateRange(10,3600)][int]$Segundos=600,[switch]$SoloBase)
+$ErrorActionPreference="Stop"
+$root=Split-Path -Parent $PSScriptRoot
+$binary=Join-Path $root 'target\release\pulso.exe'
+if (!(Test-Path -LiteralPath $binary -PathType Leaf)){throw 'Compila PULSO en modo release antes de medir.'}
+$dir=Join-Path $root ("mediciones\Reposo-"+(Get-Date -Format 'yyyyMMdd-HHmmss'))
+$profileDir=Join-Path $root (".tools\reposo-"+[guid]::NewGuid())
+if(Get-Process -Name pulso -ErrorAction SilentlyContinue){throw "PULSO ya esta abierto."}
+$null=New-Item -ItemType Directory -Path $dir,$profileDir
+if (-not ('Reposo' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Text;
+using System.IO;
+using System.Globalization;
+using System.Threading;
+public static class Reposo {
+  [StructLayout(LayoutKind.Sequential)]
+  struct Memory {public uint size,load; public ulong total,avail,page,freePage,virt,freeVirt,extended;}
+  [StructLayout(LayoutKind.Sequential)]
+  struct Input {public uint size,last;}
+  [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long i,out long k,out long u);
+  [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref Memory m);
+  [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Input data);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c,string t);
+  [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h,int id);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint m,IntPtr w,StringBuilder l,uint f,uint t,out IntPtr result);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h,uint m,IntPtr w,IntPtr l);
+  public static bool StayAwake(bool active) {return SetThreadExecutionState(active?0x80000001u:0x80000000u)!=0;}
+  static uint Last(){
+    var d=new Input{size=8}; if(!GetLastInputInfo(ref d))throw new Exception("GetLastInputInfo");return d.last;
+  }
+  public static double Idle(){return unchecked((uint)Environment.TickCount-Last())/1000.0;}
+  public static IntPtr Window(int pid){
+    var h=FindWindow("PulsoDesktopPhase1","PULSO");uint owner;
+    GetWindowThreadProcessId(h,out owner);return owner==pid?h:IntPtr.Zero;
+  }
+  static string Caption(IntPtr h,int id){
+    IntPtr result;var buf=new StringBuilder(128);
+    if(SendMessageTimeout(GetDlgItem(h,id),13,(IntPtr)128,buf,2,2000,out result)==IntPtr.Zero)throw new Exception("Sin respuesta de PULSO");
+    return buf.ToString();
+  }
+  public static void Verify(int pid){
+    var h=Window(pid);
+    if(h==IntPtr.Zero || IsWindowVisible(h) || !Caption(h,23).StartsWith("Activar modo real") || Caption(h,22)!="Pausar")
+       throw new Exception("PULSO no esta en simulacion activa en bandeja.");
+  }
+  public static void Exit(int pid){
+    var h=Window(pid); if(h!=IntPtr.Zero)PostMessageW(h,273,(IntPtr)24,IntPtr.Zero);
+  }
+  public static void Run(string path,int seconds,Process p){
+    var m=new Memory{size=(uint)Marshal.SizeOf(typeof(Memory))};
+    int cpus=Environment.ProcessorCount;
+    long idle,k,u;
+    if(!GetSystemTimes(out idle,out k,out u))throw new Exception("GetSystemTimes");
+    long prevTotal=k+u,prevIdle=idle;
+    double lastTime=0,cpu0=p==null?0:p.TotalProcessorTime.TotalSeconds,prevCpu=cpu0;
+    uint input=Last(); int events=0;
+    var inv=CultureInfo.InvariantCulture;
+    using(var f=new StreamWriter(path,false,Encoding.UTF8)){
+      f.WriteLine("Segundos,Intervalo_s,CPU_Windows_pct,RAM_Windows_pct,Disponible_MiB,Total_MiB,Actividad,Inactividad_s,PULSO_CPU_pct,PULSO_CPU_total_s,PULSO_WS_bytes,PULSO_Privada_bytes");
+      var timer=Stopwatch.StartNew();
+      for(int target=2; target<=seconds+1; target+=2){
+        double left=Math.Min(target,seconds)-timer.Elapsed.TotalSeconds;
+        if(left>0)Thread.Sleep((int)Math.Ceiling(1000*left));
+        if(!GetSystemTimes(out idle,out k,out u)||!GlobalMemoryStatusEx(ref m))throw new Exception("Contadores de Windows");
+        double t=timer.Elapsed.TotalSeconds,dt=t-lastTime;
+        if(dt>6 || dt<=0 || k+u<=prevTotal)throw new Exception("Medicion interrumpida.");
+        double system=100*(1.0-(double)(idle-prevIdle)/(k+u-prevTotal));
+        uint current=Last();int change=current!=input?1:0;events+=change;input=current;
+        string app=",,,";
+        if(p!=null){
+          p.Refresh();if(p.HasExited || IsWindowVisible(Window(p.Id)))throw new Exception("PULSO cerrado o visible.");
+          double cpu=p.TotalProcessorTime.TotalSeconds;
+          app=string.Format(inv,"{0:F8},{1:F8},{2},{3}",100*(cpu-prevCpu)/dt/cpus,cpu-cpu0,p.WorkingSet64,p.PrivateMemorySize64);
+          prevCpu=cpu;
+        }
+        f.WriteLine(string.Format(inv,"{0:F6},{1:F6},{2:F6},{3:F6},{4:F4},{5:F4},{6},{7:F3},{8}",t,dt,system,100.0*(1.0-(double)m.avail/m.total),m.avail/1048576.0,m.total/1048576.0,change,Idle(),app));
+        prevIdle=idle;prevTotal=k+u;lastTime=t;
+        if(target%60==0 || target>=seconds){
+          f.Flush();
+          if(p!=null)Verify(p.Id);
+          else if(Process.GetProcessesByName("pulso").Length!=0)throw new Exception("PULSO detectado durante la base.");
+          Console.WriteLine("{0:HH:mm:ss} {1} {2:F1} s | intervalos con actividad: {3}",DateTime.Now,p==null?"Base":"Simulacion",t,events);
+        }
+      }
+    }
+  }
+}
+'@
+}
+function Write-BenchStatus([string]$message){
+    $line=(Get-Date -Format o)+" "+$message
+    Add-Content -LiteralPath (Join-Path $dir 'sesion.txt') -Value $line
+    Write-Output $line
+}
+Write-Output $dir
+Write-BenchStatus "SHA256=$((Get-FileHash $binary).Hash) CPU_logicas=$([Environment]::ProcessorCount) Windows=$([Environment]::OSVersion.Version)"
+$p=$null
+try{
+    if(![Reposo]::StayAwake($true)){throw 'Fallo la solicitud temporal de mantener el equipo despierto.'}
+    Write-BenchStatus "Inactividad inicial $([Reposo]::Idle()) s. Esperando al menos 30 s sin entrada."
+    while([Reposo]::Idle() -lt 30){Start-Sleep -Seconds 5}
+    if(Get-Process -Name pulso -ErrorAction SilentlyContinue){throw 'PULSO activo antes de comenzar.'}
+    Write-BenchStatus "Comienza base"
+    [Reposo]::Run((Join-Path $dir "Base.csv"),$Segundos,$null)
+    Write-BenchStatus "Termina base"
+    if($SoloBase){return}
+    if(Get-Process -Name pulso -ErrorAction SilentlyContinue){throw 'Otra instancia en ejecucion.'}
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$binary
+    $info.Arguments="--tray"
+    $info.WindowStyle="Hidden"
+    $info.UseShellExecute=$false
+    $info.EnvironmentVariables['LOCALAPPDATA']=$profileDir
+    $p=[Diagnostics.Process]::Start($info)
+    Write-BenchStatus "PULSO PID=$($p.Id), perfil vacio. Estabilizacion de 30 s."
+    Start-Sleep -Seconds 30
+    [Reposo]::Verify($p.Id)
+    Write-BenchStatus "Comienza simulacion verificada"
+    [Reposo]::Run((Join-Path $dir "Simulacion.csv"),$Segundos,$p)
+    [Reposo]::Verify($p.Id)
+    Write-BenchStatus "Termina simulacion verificada"
+}finally{
+    $null=[Reposo]::StayAwake($false)
+    if($null -ne $p -and !$p.HasExited){
+        [Reposo]::Exit($p.Id)
+        if(!$p.WaitForExit(10000)){throw "No respondio la salida de la instancia de prueba."}
+        Write-BenchStatus "PULSO cerrado. Codigo $($p.ExitCode)"
+    }
+}
